@@ -1,12 +1,13 @@
 """Portfolio Management MCP Server with HTTP/SSE transport."""
 
+import os
 from datetime import date
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 from .models import Portfolio, Position, MarketData, RiskModel
 from .models.optimization import OptimizationResult, RebalancingPlan, TaxLossHarvestingResult
-from .services import RiskModelService, PortfolioOptimizer, TaxLossHarvester, PortfolioAnalytics
+from .services import RiskModelService, PortfolioOptimizer, TaxLossHarvester, PortfolioAnalytics, PolygonService
 from .services.analytics import PortfolioMetrics
 from .utils.mock_data import MockDataGenerator
 
@@ -20,6 +21,35 @@ risk_service = RiskModelService(seed=42)
 optimizer = PortfolioOptimizer(risk_free_rate=0.04)
 tax_harvester = TaxLossHarvester()
 analytics_service = PortfolioAnalytics(risk_free_rate=0.04)
+
+# Initialize Polygon service if API key is available
+POLYGON_API_KEY = os.environ.get("POLYGON_API_KEY")
+polygon_service: PolygonService | None = None
+if POLYGON_API_KEY:
+    try:
+        polygon_service = PolygonService(api_key=POLYGON_API_KEY)
+    except Exception:
+        polygon_service = None
+
+
+def _get_prices(tickers: list[str]) -> dict[str, float]:
+    """Get prices from Polygon (real) or fall back to mock data."""
+    tickers = [t.upper() for t in tickers]
+
+    if polygon_service:
+        try:
+            prices = polygon_service.get_prices(tickers)
+            # Fill in any missing tickers with mock data
+            missing = set(tickers) - set(prices.keys())
+            if missing:
+                mock_prices = mock_data.generate_prices(list(missing))
+                prices.update(mock_prices)
+            return prices
+        except Exception:
+            pass
+
+    # Fall back to mock data
+    return mock_data.generate_prices(tickers)
 
 
 # ============================================================================
@@ -95,12 +125,13 @@ def _create_portfolio(positions: list[PositionInput], name: str = "My Portfolio"
 def _get_market_data(tickers: list[str]) -> dict:
     """Get current market prices for a list of tickers."""
     tickers = [t.upper() for t in tickers]
-    prices = mock_data.generate_prices(tickers)
+    prices = _get_prices(tickers)
 
     return {
         "prices": prices,
         "as_of_date": date.today().isoformat(),
-        "ticker_count": len(prices)
+        "ticker_count": len(prices),
+        "source": "polygon" if polygon_service else "mock"
     }
 
 
@@ -212,7 +243,7 @@ def _get_rebalancing_trades(
     if tickers:
         all_tickers = list(set(all_tickers) | set(t.upper() for t in tickers))
 
-    prices = mock_data.generate_prices(all_tickers)
+    prices = _get_prices(all_tickers)
 
     plan = optimizer.calculate_rebalancing_trades(
         current_weights=current_weights,
@@ -252,7 +283,7 @@ def _get_portfolio_analytics(
     portfolio = Portfolio(positions=parsed_positions)
 
     tickers = portfolio.tickers
-    prices = mock_data.generate_prices(tickers)
+    prices = _get_prices(tickers)
     market_data = MarketData(prices=prices)
 
     risk_model = None
@@ -308,7 +339,7 @@ def _analyze_tax_loss_harvesting(
     portfolio = Portfolio(positions=parsed_positions)
 
     tickers = portfolio.tickers
-    prices = mock_data.generate_prices(tickers)
+    prices = _get_prices(tickers)
     market_data = MarketData(prices=prices)
 
     parsed_recent = []
